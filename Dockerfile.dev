@@ -1,0 +1,25 @@
+# Development Dockerfile with Go toolchain for live reloading
+FROM golang:1.23-alpine
+
+# Install necessary tools for development
+RUN apk --no-cache add ca-certificates git
+
+# Set working directory
+WORKDIR /app
+
+# Copy go mod files first for better caching
+COPY go.mod go.sum ./
+
+# Download dependencies
+RUN go mod download
+
+# Copy source code (will be overridden by volume mount in docker-compose)
+COPY . .
+
+# No need to install air - we'll use go run for development
+
+# Expose port for health checks or metrics
+EXPOSE 8080
+
+# Default command (will be overridden by docker-compose)
+CMD ["go", "run", "cmd/main.go"]

@@ -1,15 +1,29 @@
 # Override for development - automatically loaded by docker-compose
-version: '3.8'
-
 services:
   logsniff:
-    # For development, mount source code for live reload
+    # Mount source code for live reloading
     volumes:
       - .:/app
-    # Override command for development (uncomment if needed)
-    # command: go run cmd/main.go -namespace=${NAMESPACE:-default}
+      - go-mod-cache:/go/pkg/mod  # Cache Go modules
+    # Override command to use go run for live reloading
+    # To apply changes: restart with docker-compose restart logsniff
+    command: go run cmd/main.go -namespace=${NAMESPACE:-logsniff-simulations}
+    # Development environment
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - NAMESPACE=${NAMESPACE:-logsniff-simulations}
+      - KUBECONFIG=/root/.kube/config
+      - CGO_ENABLED=0
+    # Use development image with Go toolchain
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
     
   redis:
     # Expose redis-cli for debugging
     ports:
       - "6379:6379"
+
+volumes:
+  go-mod-cache:

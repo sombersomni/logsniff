@@ -188,7 +188,7 @@ func (qp *QueueProcessor) calculateRate(entries []queue.LogQueueEntry) float64 {
 	}
 
 	timeSpan := latest.Sub(earliest)
-	
+
 	// If time span is very small (less than 1 minute), use a minimum window
 	if timeSpan < time.Minute {
 		timeSpan = time.Minute
@@ -304,8 +304,6 @@ func (p *LogProcessor) StartLogStreaming(ctx context.Context, podNames []string)
 		log.Println("📊 Redis queue monitoring enabled")
 	} else {
 		log.Println("⚠️  Redis unavailable - using fallback mode with immediate processing")
-		// Start immediate log display processor for fallback mode
-		go p.displayCriticalLogs(ctx)
 	}
 
 	// Start streaming logs from each pod
@@ -388,17 +386,6 @@ func (p *LogProcessor) parseLine(line, podName string) LogEntry {
 	}
 
 	return entry
-}
-
-func (p *LogProcessor) displayCriticalLogs(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case entry := <-p.output:
-			p.printLogEntry(entry)
-		}
-	}
 }
 
 // monitorQueue monitors the Redis queue and processes batches when size limit is reached
@@ -522,26 +509,6 @@ func (p *LogProcessor) displayPriorityAlerts(alerts []AlertEntry) {
 		fmt.Printf("    %s%s%s\n\n", color, alert.Message, reset)
 	}
 	fmt.Printf("═══════════════════════════════════════════════════════════════\n")
-}
-
-func (p *LogProcessor) printLogEntry(entry LogEntry) {
-	var emoji, color string
-	switch entry.Level {
-	case Critical:
-		emoji, color = "💥", "\033[91m" // Red
-	case Error:
-		emoji, color = "❌", "\033[91m" // Red
-	case Warning:
-		emoji, color = "⚠️", "\033[93m" // Yellow
-	default:
-		emoji, color = "ℹ️", "\033[96m" // Cyan
-	}
-
-	reset := "\033[0m"
-	timestamp := entry.Timestamp.Format("15:04:05.000")
-
-	fmt.Printf("\n%s%s [%s] %s: %s%s\n",
-		color, emoji, timestamp, entry.PodName, entry.Message, reset)
 }
 
 // GetAlertOutput returns the alert output channel for external consumers
