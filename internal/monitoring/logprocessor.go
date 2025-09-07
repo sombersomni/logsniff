@@ -164,18 +164,38 @@ func (qp *QueueProcessor) calculateRate(entries []queue.LogQueueEntry) float64 {
 		return 0
 	}
 
-	// Filter entries within the time window
-	now := time.Now()
-	cutoff := now.Add(-qp.windowSize)
+	// For batch processing, calculate rate based on the actual time span of entries
+	// or assume they occurred recently if we can't determine a good time span
+	if len(entries) == 1 {
+		// Single entry - assume it's recent, give it a base rate
+		return float64(len(entries))
+	}
 
-	validCount := 0
-	for _, entry := range entries {
-		if entry.Timestamp.After(cutoff) {
-			validCount++
+	// Find the time span of the entries
+	var earliest, latest time.Time
+	for i, entry := range entries {
+		if i == 0 {
+			earliest = entry.Timestamp
+			latest = entry.Timestamp
+		} else {
+			if entry.Timestamp.Before(earliest) {
+				earliest = entry.Timestamp
+			}
+			if entry.Timestamp.After(latest) {
+				latest = entry.Timestamp
+			}
 		}
 	}
 
-	return float64(validCount) / qp.windowSize.Minutes()
+	timeSpan := latest.Sub(earliest)
+	
+	// If time span is very small (less than 1 minute), use a minimum window
+	if timeSpan < time.Minute {
+		timeSpan = time.Minute
+	}
+
+	rate := float64(len(entries)) / timeSpan.Minutes()
+	return rate
 }
 
 // calculateImportanceScore calculates importance based on rate and severity
