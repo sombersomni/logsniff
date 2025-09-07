@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"strconv"
 	"time"
 
 	"logsniff/internal/k8s"
@@ -19,15 +21,29 @@ type AnomalyMonitor struct {
 }
 
 func NewAnomalyMonitor(client *k8s.Client) *AnomalyMonitor {
-	// Default Redis configuration
+	// Redis configuration from environment variables
+	redisHost := os.Getenv("REDIS_HOST")
+	if redisHost == "" {
+		redisHost = "localhost"
+	}
+	
+	redisPort := 6379
+	if portStr := os.Getenv("REDIS_PORT"); portStr != "" {
+		if port, err := strconv.Atoi(portStr); err == nil {
+			redisPort = port
+		}
+	}
+
 	redisConfig := queue.Config{
-		Host:        "localhost",
-		Port:        6379,
-		Password:    "",
+		Host:        redisHost,
+		Port:        redisPort,
+		Password:    os.Getenv("REDIS_PASSWORD"),
 		DB:          0,
 		MaxRetries:  3,
 		DialTimeout: 5 * time.Second,
 	}
+
+	fmt.Printf("🔗 Connecting to Redis at %s:%d\n", redisHost, redisPort)
 
 	// Create Redis queue with default settings
 	redisQueue, err := queue.NewRedisQueue(redisConfig, "logsniff:logs", 1000)
