@@ -53,10 +53,35 @@ func NewAnomalyMonitor(client *k8s.Client) *AnomalyMonitor {
 		// In a production environment, you might want to handle this differently
 	}
 
+	// Configure queue processor settings from environment
+	queueSizeLimit := int64(50) // Default for development
+	if envLimit := os.Getenv("QUEUE_SIZE_LIMIT"); envLimit != "" {
+		if limit, err := strconv.ParseInt(envLimit, 10, 64); err == nil {
+			queueSizeLimit = limit
+		}
+	}
+
+	batchSize := int64(25) // Default for development  
+	if envBatch := os.Getenv("BATCH_SIZE"); envBatch != "" {
+		if batch, err := strconv.ParseInt(envBatch, 10, 64); err == nil {
+			batchSize = batch
+		}
+	}
+
+	alertInterval := 30 * time.Second // Reduced for development
+	if envInterval := os.Getenv("ALERT_INTERVAL"); envInterval != "" {
+		if interval, err := time.ParseDuration(envInterval); err == nil {
+			alertInterval = interval
+		}
+	}
+
+	fmt.Printf("📊 Queue config: size_limit=%d, batch_size=%d, alert_interval=%v\n", 
+		queueSizeLimit, batchSize, alertInterval)
+
 	return &AnomalyMonitor{
 		client:       client,
 		detector:     anomaly.NewDetector(),
-		logProcessor: NewLogProcessor(client, redisQueue),
+		logProcessor: NewLogProcessorWithConfig(client, redisQueue, queueSizeLimit, batchSize, 5*time.Minute, alertInterval),
 		anomalies:    make(chan anomaly.Anomaly, 100),
 	}
 }

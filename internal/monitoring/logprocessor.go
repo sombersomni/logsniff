@@ -275,8 +275,8 @@ type LogProcessor struct {
 }
 
 func NewLogProcessor(client *k8s.Client, redisQueue *queue.RedisQueue) *LogProcessor {
-	// Default: queue size limit 1000, batch size 100, 5-minute window, 5-minute alert interval
-	return NewLogProcessorWithConfig(client, redisQueue, 1000, 100, 5*time.Minute, 5*time.Minute)
+	// Default: queue size limit 50 (reduced for testing), batch size 25, 5-minute window, 5-minute alert interval
+	return NewLogProcessorWithConfig(client, redisQueue, 50, 25, 5*time.Minute, 5*time.Minute)
 }
 
 func NewLogProcessorWithConfig(client *k8s.Client, redisQueue *queue.RedisQueue, queueSizeLimit, batchSize int64, windowSize, alertInterval time.Duration) *LogProcessor {

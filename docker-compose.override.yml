@@ -15,6 +15,10 @@ services:
       - NAMESPACE=logsniff-simulations
       - KUBECONFIG=/root/.kube/config
       - CGO_ENABLED=0
+      # Queue processor configuration for development
+      - QUEUE_SIZE_LIMIT=50
+      - BATCH_SIZE=25  
+      - ALERT_INTERVAL=30s
     # Use development image with Go toolchain
     build:
       context: .
