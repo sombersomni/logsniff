@@ -12,17 +12,21 @@ The monitoring tool follows a **log-centric architecture** where all system even
 
 The **Data Ingestion Layer** handles multiple concurrent kubectl log streams using Go's goroutines, implementing circular buffers to prevent memory overflow. Each pod generates an independent stream that feeds into the processing pipeline. The ingestion layer maintains connection pools and implements exponential backoff for failed connections, ensuring resilient log collection even during network instability.
 
-The **Stream Processing Layer** applies real-time filtering using grep patterns and severity level detection. Critical and warning logs receive priority routing while info logs are filtered out at the source to reduce downstream processing overhead. This layer implements pattern matching for crash-loop detection by monitoring restart count increases and calculating restart rates per second.
+The **Stream Processing Layer** applies real-time filtering using regex patterns and severity level detection. Critical, error, and warning logs receive priority routing while info logs are filtered out at the source to reduce downstream processing overhead. This layer implements pattern matching for crash-loop detection by monitoring restart count increases and calculating restart rates per second.
 
-The **Terminal UI Layer** uses BubbleTea's message-passing architecture to maintain responsive interfaces during high-volume streaming. The UI implements virtual scrolling for large log volumes and damage-based rendering to update only changed screen regions. Multi-pane layouts display logs, pod status, and metrics simultaneously with synchronized updates.
+The **Queue Processing Layer** uses Redis-based queuing for intelligent log buffering and batch processing. The QueueProcessor manages log entries in Redis queues, calculates importance scores based on frequency and severity, and implements alert deduplication with configurable time intervals. This layer enables rate-based alerting and prevents alert fatigue through priority scoring.
 
-The **Alerting Layer** provides immediate visual and audio notifications for critical events. It maintains alert state across UI refreshes and implements priority queues to ensure critical alerts always surface even during overwhelming log volumes.
+The **Terminal UI Layer** uses direct log streaming for immediate display when Redis is available, or falls back to real-time processing when Redis is unavailable. The UI implements color-coded severity indicators and maintains responsive interfaces during high-volume streaming with automatic log history management.
+
+The **Alerting Layer** provides priority-based notifications using importance scoring algorithms. It maintains alert state with per-pod timing controls and implements sophisticated deduplication to ensure critical alerts surface appropriately while preventing notification spam during log bursts.
 
 **Data Flow Pattern:**
 ```
-[Kubectl Streams] → [Circular Buffers] → [Filter Engine] → [Priority Queues] → [UI Renderer]
-        ↓                    ↓                ↓              ↓
-[Connection Pool]    [Memory Manager]   [Pattern Matcher]  [Alert System]
+[Kubectl Streams] → [Severity Filter] → [Redis Queue] → [Batch Processor] → [Priority Alerts]
+        ↓                    ↓              ↓              ↓                    ↓
+[Connection Pool]    [Pattern Matcher]  [Rate Calculator] [Importance Scorer] [Alert Display]
+        ↓                    ↓              ↓              ↓                    ↓
+[Error Recovery] → [Fallback Mode] → [Immediate Display] ← [Redis Unavailable]
 ```
 
 ## Terminal interface design balances information density with usability
@@ -77,15 +81,15 @@ Real-time log monitoring generates significant computational and network overhea
 
 **Efficient Data Structures:**
 
-**Priority queues** ensure critical messages always reach the UI even during overwhelming log volumes. The system maintains separate queues for different severity levels with higher-priority messages pre-empting lower-priority ones during resource constraints.
+**Redis-based queues** provide persistent log buffering with automatic size management and FIFO processing. The system maintains a single Redis list per namespace with configurable size limits (default: 1000 entries) and batch processing thresholds (default: 100 entries per batch). Queue operations use Redis pipelining for optimal performance.
 
-**Memory-mapped files** provide efficient access to historical log data without loading entire files into memory. This approach enables fast searching through large log histories while maintaining small memory footprints.
+**Priority scoring algorithms** ensure critical messages receive appropriate attention through importance calculations. The system groups log entries by pod and severity level, calculating per-minute rates within sliding time windows and applying severity multipliers for intelligent alert prioritization.
 
-**Adaptive Sampling:**
+**Redis Queue Management:**
 
-During high-volume periods exceeding **1000 messages per second**, the system automatically enables adaptive sampling that maintains critical and warning messages while sampling info-level messages at reduced rates. Sampling algorithms preserve message distribution patterns and temporal relationships while reducing processing overhead.
+The system implements **automatic fallback behavior** when Redis becomes unavailable, switching to immediate log processing mode without data loss. Queue monitoring occurs every 30 seconds to trigger batch processing when size limits are reached. Redis operations include connection pooling, automatic retry logic, and graceful degradation patterns for high reliability.
 
-The system implements **back-pressure mechanisms** that slow log ingestion rates when UI rendering cannot keep pace, preventing buffer overflows and maintaining system stability during extreme load conditions.
+The system implements **batch processing optimization** that groups log entries by pod and severity level for efficient rate calculations. Processing occurs in configurable batches (default: 100 entries) with importance scoring applied to determine alert priority and prevent notification fatigue.
 
 ## Configuration management supports flexible deployment patterns
 
@@ -105,7 +109,7 @@ The system supports multiple configuration modes for namespace selection: **sing
 
 **Alert Threshold Management:**
 
-The system supports **baseline-driven thresholds** that establish normal behavior patterns over time and alert on deviations. Default thresholds include restart rates exceeding **0.1 restarts per second**, log error rates above **10 errors per minute**, and pod crash frequencies exceeding **3 crashes per hour**.
+The system supports **importance score-based thresholds** that combine log frequency with severity levels for intelligent alerting. The QueueProcessor calculates importance scores using severity multipliers (Critical: 4.0x, Error: 2.0x, Warning: 1.0x) applied to per-minute rates within 5-minute sliding windows. Alert deduplication prevents notification spam with configurable per-pod intervals (default: 5 minutes between alerts for the same pod).
 
 **User Preference Persistence:**
 
@@ -211,18 +215,22 @@ func (c *Client) GetPodRestartCount(ctx context.Context, podName string) (int32,
 }
 ```
 
-**Log Processing Engine:**
+**Log Processing Engine with QueueProcessor:**
 
 ```go
-package processing
+package monitoring
 
 import (
     "bufio"
     "context"
-    "io"
+    "fmt"
     "regexp"
     "strings"
+    "sync"
     "time"
+    
+    "logsniff/internal/k8s"
+    "logsniff/internal/queue"
 )
 
 type LogLevel int
@@ -230,6 +238,7 @@ type LogLevel int
 const (
     Info LogLevel = iota
     Warning
+    Error
     Critical
 )
 
@@ -240,69 +249,132 @@ type LogEntry struct {
     PodName   string
 }
 
-type LogProcessor struct {
-    criticalPattern *regexp.Regexp
-    warningPattern  *regexp.Regexp
-    output         chan LogEntry
+type AlertEntry struct {
+    LogEntry
+    ImportanceScore float64
+    Rate            float64 // entries per minute
 }
 
-func NewLogProcessor() *LogProcessor {
+type QueueProcessor struct {
+    mu             sync.RWMutex
+    redisQueue     *queue.RedisQueue
+    queueSizeLimit int64
+    batchSize      int64
+    alertInterval  time.Duration
+    lastAlert      map[string]time.Time
+    windowSize     time.Duration
+}
+
+type LogProcessor struct {
+    client          *k8s.Client
+    criticalPattern *regexp.Regexp
+    errorPattern    *regexp.Regexp
+    warningPattern  *regexp.Regexp
+    output          chan LogEntry
+    alertOutput     chan AlertEntry
+    queueProcessor  *QueueProcessor
+}
+
+func NewLogProcessor(client *k8s.Client, redisQueue *queue.RedisQueue) *LogProcessor {
     return &LogProcessor{
-        criticalPattern: regexp.MustCompile(`(?i)(critical|fatal|error)`),
+        client:          client,
+        criticalPattern: regexp.MustCompile(`(?i)(critical|fatal|panic|died|crashed|failed to start|oom|out of memory)`),
+        errorPattern:    regexp.MustCompile(`(?i)(error|exception|failed|failure)`),
         warningPattern:  regexp.MustCompile(`(?i)(warn|warning)`),
-        output:         make(chan LogEntry, 1000), // Buffered channel
+        output:          make(chan LogEntry, 1000),
+        alertOutput:     make(chan AlertEntry, 100),
+        queueProcessor:  NewQueueProcessor(redisQueue, 1000, 100, 5*time.Minute, 5*time.Minute),
     }
 }
 
-func (p *LogProcessor) ProcessStream(ctx context.Context, reader io.Reader, podName string) error {
-    scanner := bufio.NewScanner(reader)
-    
+func (p *LogProcessor) streamPodLogs(ctx context.Context, podName string) error {
+    stream, err := p.client.GetPodLogs(ctx, podName, nil)
+    if err != nil {
+        return fmt.Errorf("failed to get log stream: %w", err)
+    }
+    defer stream.Close()
+
+    scanner := bufio.NewScanner(stream)
     for scanner.Scan() {
-        select {
-        case <-ctx.Done():
-            return ctx.Err()
-        default:
-        }
-        
         line := scanner.Text()
         entry := p.parseLine(line, podName)
-        
-        // Filter out info logs
-        if entry.Level == Info {
-            continue
-        }
-        
-        select {
-        case p.output <- entry:
-        case <-ctx.Done():
-            return ctx.Err()
+
+        // Only process warning, error, and critical logs
+        if entry.Level >= Warning {
+            // Add to Redis queue for batch processing
+            if err := p.queueProcessor.AddEntry(ctx, entry); err != nil {
+                log.Printf("Failed to add entry to queue: %v", err)
+            }
+
+            // Also send to immediate output channel
+            select {
+            case p.output <- entry:
+            case <-ctx.Done():
+                return ctx.Err()
+            default:
+                // Channel full, drop log
+            }
         }
     }
-    
+
     return scanner.Err()
 }
 
-func (p *LogProcessor) parseLine(line, podName string) LogEntry {
-    entry := LogEntry{
-        Timestamp: time.Now(),
-        Message:   line,
-        PodName:   podName,
-        Level:     Info, // default
+func (qp *QueueProcessor) ProcessQueueBatch(ctx context.Context) ([]AlertEntry, error) {
+    if qp.redisQueue == nil {
+        return []AlertEntry{}, nil
     }
-    
-    lowerLine := strings.ToLower(line)
-    
-    if p.criticalPattern.MatchString(lowerLine) {
-        entry.Level = Critical
-    } else if p.warningPattern.MatchString(lowerLine) {
-        entry.Level = Warning
+
+    entries, err := qp.redisQueue.PopBatch(ctx, qp.batchSize)
+    if err != nil {
+        return nil, fmt.Errorf("failed to pop batch from queue: %w", err)
     }
-    
-    return entry
+
+    // Group entries by pod and level for rate calculation
+    groupedEntries := qp.groupEntriesByPodLevel(entries)
+
+    var alerts []AlertEntry
+    for _, groupEntries := range groupedEntries {
+        if len(groupEntries) == 0 {
+            continue
+        }
+
+        latestEntry := groupEntries[len(groupEntries)-1]
+        rate := qp.calculateRate(groupEntries)
+        
+        logEntry := LogEntry{
+            Timestamp: latestEntry.Timestamp,
+            Level:     LogLevel(latestEntry.Level),
+            Message:   latestEntry.Message,
+            PodName:   latestEntry.PodName,
+        }
+
+        importanceScore := qp.calculateImportanceScore(logEntry, rate)
+
+        alerts = append(alerts, AlertEntry{
+            LogEntry:        logEntry,
+            ImportanceScore: importanceScore,
+            Rate:            rate,
+        })
+    }
+
+    return alerts, nil
 }
 
-func (p *LogProcessor) Output() <-chan LogEntry {
-    return p.
+func (qp *QueueProcessor) calculateImportanceScore(entry LogEntry, rate float64) float64 {
+    var severityMultiplier float64
+    switch entry.Level {
+    case Critical:
+        severityMultiplier = 4.0
+    case Error:
+        severityMultiplier = 2.0
+    case Warning:
+        severityMultiplier = 1.0
+    default:
+        severityMultiplier = 0.5
+    }
+
+    return rate * severityMultiplier
 }
 ```
 
