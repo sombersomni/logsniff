@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"logsniff/internal/k8s"
+	"logsniff/internal/queue"
 )
 
 type LogLevel int
@@ -37,74 +38,133 @@ type AlertEntry struct {
 	Rate            float64 // entries per minute
 }
 
-// RateCalculator tracks entry rates and calculates importance scores
-type RateCalculator struct {
-	mu            sync.RWMutex
-	entryHistory  map[string][]time.Time // podName -> timestamps
-	windowSize    time.Duration          // time window for rate calculation
-	alertInterval time.Duration          // how often to send alerts
-	lastAlert     map[string]time.Time   // podName -> last alert time
+// QueueProcessor manages Redis-based log queue and rate calculations
+type QueueProcessor struct {
+	mu             sync.RWMutex
+	redisQueue     *queue.RedisQueue
+	queueSizeLimit int64
+	batchSize      int64
+	alertInterval  time.Duration
+	lastAlert      map[string]time.Time
+	windowSize     time.Duration
 }
 
-// NewRateCalculator creates a new rate calculator
-func NewRateCalculator(windowSize, alertInterval time.Duration) *RateCalculator {
-	return &RateCalculator{
-		entryHistory:  make(map[string][]time.Time),
-		windowSize:    windowSize,
-		alertInterval: alertInterval,
-		lastAlert:     make(map[string]time.Time),
+// NewQueueProcessor creates a new queue processor
+func NewQueueProcessor(redisQueue *queue.RedisQueue, queueSizeLimit, batchSize int64, alertInterval, windowSize time.Duration) *QueueProcessor {
+	return &QueueProcessor{
+		redisQueue:     redisQueue,
+		queueSizeLimit: queueSizeLimit,
+		batchSize:      batchSize,
+		alertInterval:  alertInterval,
+		lastAlert:      make(map[string]time.Time),
+		windowSize:     windowSize,
 	}
 }
 
-// AddEntry records a new log entry and calculates its rate
-func (rc *RateCalculator) AddEntry(entry LogEntry) float64 {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	
-	key := fmt.Sprintf("%s-%d", entry.PodName, entry.Level)
-	now := entry.Timestamp
-	
-	// Add current entry
-	rc.entryHistory[key] = append(rc.entryHistory[key], now)
-	
-	// Clean old entries outside the window
-	cutoff := now.Add(-rc.windowSize)
-	var validEntries []time.Time
-	for _, ts := range rc.entryHistory[key] {
-		if ts.After(cutoff) {
-			validEntries = append(validEntries, ts)
+// AddEntry adds a log entry to the Redis queue
+func (qp *QueueProcessor) AddEntry(ctx context.Context, entry LogEntry) error {
+	queueEntry := queue.LogQueueEntry{
+		Timestamp: entry.Timestamp,
+		Level:     int(entry.Level),
+		Message:   entry.Message,
+		PodName:   entry.PodName,
+	}
+
+	return qp.redisQueue.Push(ctx, queueEntry)
+}
+
+// ShouldProcessQueue checks if the queue has reached the size limit
+func (qp *QueueProcessor) ShouldProcessQueue(ctx context.Context) (bool, error) {
+	length, err := qp.redisQueue.Length(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	return length >= qp.queueSizeLimit, nil
+}
+
+// ProcessQueueBatch processes a batch of entries from the queue and calculates rates
+func (qp *QueueProcessor) ProcessQueueBatch(ctx context.Context) ([]AlertEntry, error) {
+	entries, err := qp.redisQueue.PopBatch(ctx, qp.batchSize)
+	if err != nil {
+		return nil, fmt.Errorf("failed to pop batch from queue: %w", err)
+	}
+
+	if len(entries) == 0 {
+		return []AlertEntry{}, nil
+	}
+
+	// Group entries by pod and level for rate calculation
+	groupedEntries := qp.groupEntriesByPodLevel(entries)
+
+	// Calculate rates and create alerts
+	var alerts []AlertEntry
+	for key, groupEntries := range groupedEntries {
+		if len(groupEntries) == 0 {
+			continue
+		}
+
+		// Use the most recent entry as representative
+		latestEntry := groupEntries[len(groupEntries)-1]
+
+		// Calculate rate based on entries in the time window
+		rate := qp.calculateRate(groupEntries)
+
+		logEntry := LogEntry{
+			Timestamp: latestEntry.Timestamp,
+			Level:     LogLevel(latestEntry.Level),
+			Message:   latestEntry.Message,
+			PodName:   latestEntry.PodName,
+		}
+
+		importanceScore := qp.calculateImportanceScore(logEntry, rate)
+
+		alerts = append(alerts, AlertEntry{
+			LogEntry:        logEntry,
+			ImportanceScore: importanceScore,
+			Rate:            rate,
+		})
+
+		log.Printf("Processed batch for %s: %d entries, rate: %.2f/min, importance: %.2f", key, len(groupEntries), rate, importanceScore)
+	}
+
+	return alerts, nil
+}
+
+// groupEntriesByPodLevel groups entries by pod name and level
+func (qp *QueueProcessor) groupEntriesByPodLevel(entries []queue.LogQueueEntry) map[string][]queue.LogQueueEntry {
+	grouped := make(map[string][]queue.LogQueueEntry)
+
+	for _, entry := range entries {
+		key := fmt.Sprintf("%s-%d", entry.PodName, entry.Level)
+		grouped[key] = append(grouped[key], entry)
+	}
+
+	return grouped
+}
+
+// calculateRate calculates entries per minute for a group
+func (qp *QueueProcessor) calculateRate(entries []queue.LogQueueEntry) float64 {
+	if len(entries) == 0 {
+		return 0
+	}
+
+	// Filter entries within the time window
+	now := time.Now()
+	cutoff := now.Add(-qp.windowSize)
+
+	validCount := 0
+	for _, entry := range entries {
+		if entry.Timestamp.After(cutoff) {
+			validCount++
 		}
 	}
-	rc.entryHistory[key] = validEntries
-	
-	// Calculate rate (entries per minute)
-	rate := float64(len(validEntries)) / rc.windowSize.Minutes()
-	return rate
+
+	return float64(validCount) / qp.windowSize.Minutes()
 }
 
-// ShouldAlert determines if an alert should be sent for this pod
-func (rc *RateCalculator) ShouldAlert(podName string) bool {
-	rc.mu.RLock()
-	defer rc.mu.RUnlock()
-	
-	lastAlert, exists := rc.lastAlert[podName]
-	if !exists {
-		return true // First alert for this pod
-	}
-	
-	return time.Since(lastAlert) >= rc.alertInterval
-}
-
-// MarkAlerted records that an alert was sent for this pod
-func (rc *RateCalculator) MarkAlerted(podName string) {
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-	rc.lastAlert[podName] = time.Now()
-}
-
-// CalculateImportanceScore calculates importance based on rate and severity
-func (rc *RateCalculator) CalculateImportanceScore(entry LogEntry, rate float64) float64 {
-	// Base severity multipliers
+// calculateImportanceScore calculates importance based on rate and severity
+func (qp *QueueProcessor) calculateImportanceScore(entry LogEntry, rate float64) float64 {
 	var severityMultiplier float64
 	switch entry.Level {
 	case Critical:
@@ -116,10 +176,50 @@ func (rc *RateCalculator) CalculateImportanceScore(entry LogEntry, rate float64)
 	default:
 		severityMultiplier = 0.5
 	}
-	
-	// Importance = rate * severity_multiplier
-	// Higher rates and higher severity levels get higher scores
+
 	return rate * severityMultiplier
+}
+
+// ShouldAlert determines if an alert should be sent for this pod
+func (qp *QueueProcessor) ShouldAlert(podName string) bool {
+	qp.mu.RLock()
+	defer qp.mu.RUnlock()
+
+	lastAlert, exists := qp.lastAlert[podName]
+	if !exists {
+		return true
+	}
+
+	return time.Since(lastAlert) >= qp.alertInterval
+}
+
+// MarkAlerted records that an alert was sent for this pod
+func (qp *QueueProcessor) MarkAlerted(podName string) {
+	qp.mu.Lock()
+	defer qp.mu.Unlock()
+	qp.lastAlert[podName] = time.Now()
+}
+
+// GetQueueStats returns current queue statistics
+func (qp *QueueProcessor) GetQueueStats(ctx context.Context) (map[string]any, error) {
+	qp.mu.RLock()
+	defer qp.mu.RUnlock()
+
+	length, err := qp.redisQueue.Length(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	stats := map[string]any{
+		"queue_length":     length,
+		"queue_size_limit": qp.queueSizeLimit,
+		"batch_size":       qp.batchSize,
+		"alert_interval":   qp.alertInterval.String(),
+		"window_size":      qp.windowSize.String(),
+		"tracked_pods":     len(qp.lastAlert),
+	}
+
+	return stats, nil
 }
 
 type LogProcessor struct {
@@ -129,16 +229,16 @@ type LogProcessor struct {
 	warningPattern  *regexp.Regexp
 	output          chan LogEntry
 	alertOutput     chan AlertEntry
-	rateCalculator  *RateCalculator
+	queueProcessor  *QueueProcessor
 	alertInterval   time.Duration
 }
 
-func NewLogProcessor(client *k8s.Client) *LogProcessor {
-	// Default: 5-minute window for rate calculation, 5-minute alert interval
-	return NewLogProcessorWithConfig(client, 5*time.Minute, 5*time.Minute)
+func NewLogProcessor(client *k8s.Client, redisQueue *queue.RedisQueue) *LogProcessor {
+	// Default: queue size limit 1000, batch size 100, 5-minute window, 5-minute alert interval
+	return NewLogProcessorWithConfig(client, redisQueue, 1000, 100, 5*time.Minute, 5*time.Minute)
 }
 
-func NewLogProcessorWithConfig(client *k8s.Client, windowSize, alertInterval time.Duration) *LogProcessor {
+func NewLogProcessorWithConfig(client *k8s.Client, redisQueue *queue.RedisQueue, queueSizeLimit, batchSize int64, windowSize, alertInterval time.Duration) *LogProcessor {
 	return &LogProcessor{
 		client:          client,
 		criticalPattern: regexp.MustCompile(`(?i)(critical|fatal|panic|died|crashed|failed to start|oom|out of memory)`),
@@ -146,20 +246,20 @@ func NewLogProcessorWithConfig(client *k8s.Client, windowSize, alertInterval tim
 		warningPattern:  regexp.MustCompile(`(?i)(warn|warning)`),
 		output:          make(chan LogEntry, 1000),
 		alertOutput:     make(chan AlertEntry, 100),
-		rateCalculator:  NewRateCalculator(windowSize, alertInterval),
+		queueProcessor:  NewQueueProcessor(redisQueue, queueSizeLimit, batchSize, alertInterval, windowSize),
 		alertInterval:   alertInterval,
 	}
 }
 
 func (p *LogProcessor) StartLogStreaming(ctx context.Context, podNames []string) error {
 	fmt.Printf("📋 Starting log streaming for %d pods...\n", len(podNames))
-	
-	// Start display routine
-	go p.displayCriticalLogs(ctx)
-	
+
 	// Start priority alert processor
 	go p.processAlerts(ctx)
-	
+
+	// Start queue monitoring for batch processing
+	go p.monitorQueue(ctx)
+
 	// Start streaming logs from each pod
 	for _, podName := range podNames {
 		go func(pod string) {
@@ -168,7 +268,7 @@ func (p *LogProcessor) StartLogStreaming(ctx context.Context, podNames []string)
 			}
 		}(podName)
 	}
-	
+
 	return nil
 }
 
@@ -178,7 +278,7 @@ func (p *LogProcessor) streamPodLogs(ctx context.Context, podName string) error 
 		return fmt.Errorf("failed to get log stream: %w", err)
 	}
 	defer stream.Close()
-	
+
 	scanner := bufio.NewScanner(stream)
 	for scanner.Scan() {
 		select {
@@ -186,33 +286,18 @@ func (p *LogProcessor) streamPodLogs(ctx context.Context, podName string) error 
 			return ctx.Err()
 		default:
 		}
-		
+
 		line := scanner.Text()
 		entry := p.parseLine(line, podName)
-		
+
 		// Only process warning, error, and critical logs
 		if entry.Level >= Warning {
-			// Calculate rate and importance score
-			rate := p.rateCalculator.AddEntry(entry)
-			importanceScore := p.rateCalculator.CalculateImportanceScore(entry, rate)
-			
-			// Create alert entry
-			alertEntry := AlertEntry{
-				LogEntry:        entry,
-				ImportanceScore: importanceScore,
-				Rate:            rate,
+			// Add to Redis queue instead of processing immediately
+			if err := p.queueProcessor.AddEntry(ctx, entry); err != nil {
+				log.Printf("Failed to add entry to queue: %v", err)
 			}
-			
-			// Send to alert channel for prioritized processing
-			select {
-			case p.alertOutput <- alertEntry:
-			case <-ctx.Done():
-				return ctx.Err()
-			default:
-				// Channel full, drop alert
-			}
-			
-			// Also send to regular output for immediate display
+
+			// Still send to regular output for immediate display
 			select {
 			case p.output <- entry:
 			case <-ctx.Done():
@@ -222,7 +307,7 @@ func (p *LogProcessor) streamPodLogs(ctx context.Context, podName string) error 
 			}
 		}
 	}
-	
+
 	return scanner.Err()
 }
 
@@ -233,7 +318,7 @@ func (p *LogProcessor) parseLine(line, podName string) LogEntry {
 		PodName:   podName,
 		Level:     Info,
 	}
-	
+
 	// Extract timestamp if present (kubectl format: 2023-01-01T12:00:00.000000000Z)
 	if len(line) > 30 && line[0] >= '0' && line[0] <= '9' {
 		if timestampEnd := strings.Index(line, " "); timestampEnd > 0 {
@@ -243,9 +328,9 @@ func (p *LogProcessor) parseLine(line, podName string) LogEntry {
 			}
 		}
 	}
-	
+
 	lowerLine := strings.ToLower(entry.Message)
-	
+
 	if p.criticalPattern.MatchString(lowerLine) {
 		entry.Level = Critical
 	} else if p.errorPattern.MatchString(lowerLine) {
@@ -253,7 +338,7 @@ func (p *LogProcessor) parseLine(line, podName string) LogEntry {
 	} else if p.warningPattern.MatchString(lowerLine) {
 		entry.Level = Warning
 	}
-	
+
 	return entry
 }
 
@@ -268,12 +353,43 @@ func (p *LogProcessor) displayCriticalLogs(ctx context.Context) {
 	}
 }
 
+// monitorQueue monitors the Redis queue and processes batches when size limit is reached
+func (p *LogProcessor) monitorQueue(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second) // Check queue every 30 seconds
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			shouldProcess, err := p.queueProcessor.ShouldProcessQueue(ctx)
+			if err != nil {
+				log.Printf("Error checking queue status: %v", err)
+				continue
+			}
+
+			if shouldProcess {
+				alerts, err := p.queueProcessor.ProcessQueueBatch(ctx)
+				if err != nil {
+					log.Printf("Error processing queue batch: %v", err)
+					continue
+				}
+
+				if len(alerts) > 0 {
+					p.processPriorityAlerts(alerts)
+				}
+			}
+		}
+	}
+}
+
 // processAlerts handles priority-based alert processing
 func (p *LogProcessor) processAlerts(ctx context.Context) {
 	alertBuffer := make([]AlertEntry, 0)
 	ticker := time.NewTicker(p.alertInterval)
 	defer ticker.Stop()
-	
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -294,7 +410,7 @@ func (p *LogProcessor) processPriorityAlerts(alerts []AlertEntry) {
 	if len(alerts) == 0 {
 		return
 	}
-	
+
 	// Group alerts by pod and find highest importance for each
 	podAlerts := make(map[string]AlertEntry)
 	for _, alert := range alerts {
@@ -303,28 +419,28 @@ func (p *LogProcessor) processPriorityAlerts(alerts []AlertEntry) {
 			podAlerts[alert.PodName] = alert
 		}
 	}
-	
+
 	// Convert to slice for sorting
 	var sortedAlerts []AlertEntry
 	for _, alert := range podAlerts {
-		if p.rateCalculator.ShouldAlert(alert.PodName) {
+		if p.queueProcessor.ShouldAlert(alert.PodName) {
 			sortedAlerts = append(sortedAlerts, alert)
 		}
 	}
-	
+
 	// Sort by importance score (highest first)
 	sort.Slice(sortedAlerts, func(i, j int) bool {
 		return sortedAlerts[i].ImportanceScore > sortedAlerts[j].ImportanceScore
 	})
-	
+
 	// Display top priority alerts
 	if len(sortedAlerts) > 0 {
 		p.displayPriorityAlerts(sortedAlerts)
 	}
-	
+
 	// Mark pods as alerted
 	for _, alert := range sortedAlerts {
-		p.rateCalculator.MarkAlerted(alert.PodName)
+		p.queueProcessor.MarkAlerted(alert.PodName)
 	}
 }
 
@@ -332,28 +448,28 @@ func (p *LogProcessor) processPriorityAlerts(alerts []AlertEntry) {
 func (p *LogProcessor) displayPriorityAlerts(alerts []AlertEntry) {
 	fmt.Printf("\n🚨 \033[91mPRIORITY ALERTS\033[0m (Top %d by importance)\n", len(alerts))
 	fmt.Printf("═══════════════════════════════════════════════════════════════\n")
-	
+
 	for i, alert := range alerts {
 		if i >= 10 { // Limit to top 10 alerts
 			break
 		}
-		
+
 		var emoji, color string
 		switch alert.Level {
 		case Critical:
 			emoji, color = "💥", "\033[91m" // Red
 		case Error:
-			emoji, color = "❌", "\033[91m" // Red  
+			emoji, color = "❌", "\033[91m" // Red
 		case Warning:
-			emoji, color = "⚠️", "\033[93m"  // Yellow
+			emoji, color = "⚠️", "\033[93m" // Yellow
 		default:
-			emoji, color = "ℹ️", "\033[96m"  // Cyan
+			emoji, color = "ℹ️", "\033[96m" // Cyan
 		}
-		
+
 		reset := "\033[0m"
 		timestamp := alert.Timestamp.Format("15:04:05.000")
-		
-		fmt.Printf("%s%s [%s] %s (Score: %.1f, Rate: %.1f/min)%s\n", 
+
+		fmt.Printf("%s%s [%s] %s (Score: %.1f, Rate: %.1f/min)%s\n",
 			color, emoji, timestamp, alert.PodName, alert.ImportanceScore, alert.Rate, reset)
 		fmt.Printf("    %s%s%s\n\n", color, alert.Message, reset)
 	}
@@ -366,17 +482,17 @@ func (p *LogProcessor) printLogEntry(entry LogEntry) {
 	case Critical:
 		emoji, color = "💥", "\033[91m" // Red
 	case Error:
-		emoji, color = "❌", "\033[91m" // Red  
+		emoji, color = "❌", "\033[91m" // Red
 	case Warning:
-		emoji, color = "⚠️", "\033[93m"  // Yellow
+		emoji, color = "⚠️", "\033[93m" // Yellow
 	default:
-		emoji, color = "ℹ️", "\033[96m"  // Cyan
+		emoji, color = "ℹ️", "\033[96m" // Cyan
 	}
-	
+
 	reset := "\033[0m"
 	timestamp := entry.Timestamp.Format("15:04:05.000")
-	
-	fmt.Printf("\n%s%s [%s] %s: %s%s\n", 
+
+	fmt.Printf("\n%s%s [%s] %s: %s%s\n",
 		color, emoji, timestamp, entry.PodName, entry.Message, reset)
 }
 
@@ -388,24 +504,10 @@ func (p *LogProcessor) GetAlertOutput() <-chan AlertEntry {
 // SetAlertInterval updates the alert interval configuration
 func (p *LogProcessor) SetAlertInterval(interval time.Duration) {
 	p.alertInterval = interval
-	p.rateCalculator.alertInterval = interval
+	p.queueProcessor.alertInterval = interval
 }
 
 // GetAlertStats returns current alerting statistics
-func (p *LogProcessor) GetAlertStats() map[string]any {
-	p.rateCalculator.mu.RLock()
-	defer p.rateCalculator.mu.RUnlock()
-	
-	stats := make(map[string]any)
-	stats["alert_interval"] = p.alertInterval.String()
-	stats["rate_window"] = p.rateCalculator.windowSize.String()
-	stats["tracked_pods"] = len(p.rateCalculator.lastAlert)
-	
-	totalEntries := 0
-	for _, entries := range p.rateCalculator.entryHistory {
-		totalEntries += len(entries)
-	}
-	stats["total_entries_tracked"] = totalEntries
-	
-	return stats
+func (p *LogProcessor) GetAlertStats(ctx context.Context) (map[string]any, error) {
+	return p.queueProcessor.GetQueueStats(ctx)
 }

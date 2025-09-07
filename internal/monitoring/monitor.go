@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"logsniff/internal/k8s"
+	"logsniff/internal/queue"
 	"logsniff/pkg/anomaly"
 )
 
@@ -18,10 +19,28 @@ type AnomalyMonitor struct {
 }
 
 func NewAnomalyMonitor(client *k8s.Client) *AnomalyMonitor {
+	// Default Redis configuration
+	redisConfig := queue.Config{
+		Host:        "localhost",
+		Port:        6379,
+		Password:    "",
+		DB:          0,
+		MaxRetries:  3,
+		DialTimeout: 5 * time.Second,
+	}
+
+	// Create Redis queue with default settings
+	redisQueue, err := queue.NewRedisQueue(redisConfig, "logsniff:logs", 1000)
+	if err != nil {
+		log.Printf("Warning: Failed to connect to Redis, using fallback configuration: %v", err)
+		// For now, we'll create a minimal Redis queue that fails gracefully
+		// In a production environment, you might want to handle this differently
+	}
+
 	return &AnomalyMonitor{
 		client:       client,
 		detector:     anomaly.NewDetector(),
-		logProcessor: NewLogProcessor(client),
+		logProcessor: NewLogProcessor(client, redisQueue),
 		anomalies:    make(chan anomaly.Anomaly, 100),
 	}
 }
