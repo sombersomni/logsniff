@@ -7,12 +7,12 @@ services:
       - go-mod-cache:/go/pkg/mod  # Cache Go modules
     # Override command to use go run for live reloading
     # To apply changes: restart with docker-compose restart logsniff
-    command: go run cmd/main.go -namespace=${NAMESPACE:-logsniff-simulations}
+    command: go run cmd/main.go
     # Development environment
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - NAMESPACE=${NAMESPACE:-logsniff-simulations}
+      - NAMESPACE=logsniff-simulations
       - KUBECONFIG=/root/.kube/config
       - CGO_ENABLED=0
     # Use development image with Go toolchain

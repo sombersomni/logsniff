@@ -14,8 +14,14 @@ import (
 )
 
 func main() {
+	// Check environment variable first, then fall back to flag default
+	defaultNamespace := os.Getenv("NAMESPACE")
+	if defaultNamespace == "" {
+		defaultNamespace = "default"
+	}
+
 	var (
-		namespace = flag.String("namespace", "default", "Kubernetes namespace to monitor")
+		namespace = flag.String("namespace", defaultNamespace, "Kubernetes namespace to monitor")
 		kubeconfig = flag.String("kubeconfig", "", "Path to kubeconfig file (defaults to in-cluster config)")
 	)
 	flag.Parse()
