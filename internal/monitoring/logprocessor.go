@@ -63,6 +63,11 @@ func NewQueueProcessor(redisQueue *queue.RedisQueue, queueSizeLimit, batchSize i
 
 // AddEntry adds a log entry to the Redis queue
 func (qp *QueueProcessor) AddEntry(ctx context.Context, entry LogEntry) error {
+	// If Redis is not available, skip queuing
+	if qp.redisQueue == nil {
+		return nil
+	}
+
 	queueEntry := queue.LogQueueEntry{
 		Timestamp: entry.Timestamp,
 		Level:     int(entry.Level),
@@ -75,6 +80,11 @@ func (qp *QueueProcessor) AddEntry(ctx context.Context, entry LogEntry) error {
 
 // ShouldProcessQueue checks if the queue has reached the size limit
 func (qp *QueueProcessor) ShouldProcessQueue(ctx context.Context) (bool, error) {
+	// If Redis is not available, never process queue
+	if qp.redisQueue == nil {
+		return false, nil
+	}
+
 	length, err := qp.redisQueue.Length(ctx)
 	if err != nil {
 		return false, err
@@ -85,6 +95,11 @@ func (qp *QueueProcessor) ShouldProcessQueue(ctx context.Context) (bool, error) 
 
 // ProcessQueueBatch processes a batch of entries from the queue and calculates rates
 func (qp *QueueProcessor) ProcessQueueBatch(ctx context.Context) ([]AlertEntry, error) {
+	// If Redis is not available, return empty batch
+	if qp.redisQueue == nil {
+		return []AlertEntry{}, nil
+	}
+
 	entries, err := qp.redisQueue.PopBatch(ctx, qp.batchSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to pop batch from queue: %w", err)
@@ -205,9 +220,14 @@ func (qp *QueueProcessor) GetQueueStats(ctx context.Context) (map[string]any, er
 	qp.mu.RLock()
 	defer qp.mu.RUnlock()
 
-	length, err := qp.redisQueue.Length(ctx)
-	if err != nil {
-		return nil, err
+	var length int64 = 0
+	var err error
+
+	if qp.redisQueue != nil {
+		length, err = qp.redisQueue.Length(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	stats := map[string]any{
@@ -217,6 +237,7 @@ func (qp *QueueProcessor) GetQueueStats(ctx context.Context) (map[string]any, er
 		"alert_interval":   qp.alertInterval.String(),
 		"window_size":      qp.windowSize.String(),
 		"tracked_pods":     len(qp.lastAlert),
+		"redis_available":  qp.redisQueue != nil,
 	}
 
 	return stats, nil
@@ -257,8 +278,15 @@ func (p *LogProcessor) StartLogStreaming(ctx context.Context, podNames []string)
 	// Start priority alert processor
 	go p.processAlerts(ctx)
 
-	// Start queue monitoring for batch processing
-	go p.monitorQueue(ctx)
+	// Start queue monitoring for batch processing (only if Redis is available)
+	if p.queueProcessor.redisQueue != nil {
+		go p.monitorQueue(ctx)
+		log.Println("📊 Redis queue monitoring enabled")
+	} else {
+		log.Println("⚠️  Redis unavailable - using fallback mode with immediate processing")
+		// Start immediate log display processor for fallback mode
+		go p.displayCriticalLogs(ctx)
+	}
 
 	// Start streaming logs from each pod
 	for _, podName := range podNames {
