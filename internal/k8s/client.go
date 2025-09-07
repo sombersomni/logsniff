@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -40,11 +41,32 @@ func NewClient(kubeconfig, namespace string) (*Client, error) {
 		}
 	}
 
+	// First try to load kubeconfig file
 	config, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
 	if err != nil {
+		// Only try in-cluster config if kubeconfig loading failed
+		fmt.Printf("Warning: Failed to load kubeconfig from %s: %v\n", kubeconfig, err)
 		config, err = rest.InClusterConfig()
 		if err != nil {
-			return nil, fmt.Errorf("failed to build config from file and in-cluster: %w", err)
+			return nil, fmt.Errorf("failed to build config from kubeconfig file (%s) and in-cluster: %w", kubeconfig, err)
+		}
+		fmt.Println("Using in-cluster configuration")
+	} else {
+		fmt.Printf("Using kubeconfig from: %s\n", kubeconfig)
+	}
+
+	// Fix for Docker containers: replace localhost/127.0.0.1 with host.docker.internal
+	// and disable TLS verification since the cert won't match the new hostname
+	if config != nil && config.Host != "" {
+		if strings.Contains(config.Host, "127.0.0.1") || strings.Contains(config.Host, "localhost") {
+			config.Host = strings.ReplaceAll(config.Host, "127.0.0.1", "host.docker.internal")
+			config.Host = strings.ReplaceAll(config.Host, "localhost", "host.docker.internal")
+			// For Docker environment, we need to disable cert verification since hostname changed
+			// Clear the CA data since we're going insecure
+			config.TLSClientConfig.Insecure = true
+			config.TLSClientConfig.CAData = nil
+			config.TLSClientConfig.CAFile = ""
+			fmt.Println("Note: TLS verification disabled for Docker environment")
 		}
 	}
 
