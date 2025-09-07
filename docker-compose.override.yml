@@ -1,0 +1,15 @@
+# Override for development - automatically loaded by docker-compose
+version: '3.8'
+
+services:
+  logsniff:
+    # For development, mount source code for live reload
+    volumes:
+      - .:/app
+    # Override command for development (uncomment if needed)
+    # command: go run cmd/main.go -namespace=${NAMESPACE:-default}
+    
+  redis:
+    # Expose redis-cli for debugging
+    ports:
+      - "6379:6379"

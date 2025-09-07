@@ -1,0 +1,43 @@
+version: '3.8'
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: logsniff-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - logsniff-network
+
+  logsniff:
+    build: .
+    container_name: logsniff-app
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - NAMESPACE=${NAMESPACE:-default}
+    volumes:
+      # Mount kubeconfig for local development
+      - ${HOME}/.kube:/root/.kube:ro
+    networks:
+      - logsniff-network
+    # Uncomment if running in actual k8s cluster
+    # network_mode: host
+
+volumes:
+  redis_data:
+
+networks:
+  logsniff-network:
+    driver: bridge
