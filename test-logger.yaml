@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: logger-test
+  namespace: logsniff-simulations
+spec:
+  restartPolicy: Never
+  containers:
+  - name: logger
+    image: busybox:latest
+    command: ["sh", "-c"]
+    args:
+      - |
+        counter=1
+        while [ $counter -le 100 ]; do
+          case $((counter % 6)) in
+            0)
+              echo "CRITICAL: Database connection lost at $(date)"
+              ;;
+            1)
+              echo "ERROR: Failed to process user request #$counter"
+              ;;
+            2)
+              echo "FATAL: Memory allocation failed - system unstable"
+              ;;
+            3)
+              echo "WARNING: High CPU usage detected (95%)"
+              ;;
+            4)
+              echo "PANIC: Disk space critically low"
+              ;;
+            5)
+              echo "Info: Processing item $counter of 100"
+              ;;
+          esac
+          sleep 3
+          counter=$((counter + 1))
+        done
+        echo "Test completed successfully"

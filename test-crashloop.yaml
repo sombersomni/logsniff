@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: crashloop-test
+  namespace: logsniff-simulations
+spec:
+  restartPolicy: Always
+  containers:
+  - name: crasher
+    image: busybox:latest
+    command: ["sh", "-c"]
+    args:
+      - |
+        echo "Starting application..."
+        sleep 2
+        echo "FATAL: Critical error occurred - application crashed!"
+        echo "ERROR: Failed to connect to database"
+        echo "PANIC: Out of memory condition detected"
+        exit 1

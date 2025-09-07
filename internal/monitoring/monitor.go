@@ -1,0 +1,120 @@
+package monitoring
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"time"
+
+	"logsniff/internal/k8s"
+	"logsniff/pkg/anomaly"
+)
+
+type AnomalyMonitor struct {
+	client       *k8s.Client
+	detector     *anomaly.Detector
+	logProcessor *LogProcessor
+	anomalies    chan anomaly.Anomaly
+}
+
+func NewAnomalyMonitor(client *k8s.Client) *AnomalyMonitor {
+	return &AnomalyMonitor{
+		client:       client,
+		detector:     anomaly.NewDetector(),
+		logProcessor: NewLogProcessor(client),
+		anomalies:    make(chan anomaly.Anomaly, 100),
+	}
+}
+
+func (m *AnomalyMonitor) Start(ctx context.Context) error {
+	fmt.Println("🔍 Starting anomaly detection...")
+	
+	// Get initial list of pods for log streaming
+	pods, err := m.client.GetPods(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get initial pod list: %w", err)
+	}
+	
+	// Extract running pod names for log streaming
+	var runningPods []string
+	for _, pod := range pods {
+		if pod.Phase == "Running" {
+			runningPods = append(runningPods, pod.Name)
+		}
+	}
+	
+	// Start log streaming for running pods
+	if len(runningPods) > 0 {
+		if err := m.logProcessor.StartLogStreaming(ctx, runningPods); err != nil {
+			log.Printf("Warning: Failed to start log streaming: %v", err)
+		}
+	}
+	
+	// Start the anomaly display routine
+	go m.displayAnomalies(ctx)
+	
+	// Start monitoring pods
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if err := m.checkPods(ctx); err != nil {
+				log.Printf("Error checking pods: %v", err)
+			}
+		}
+	}
+}
+
+func (m *AnomalyMonitor) checkPods(ctx context.Context) error {
+	pods, err := m.client.GetPods(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get pods: %w", err)
+	}
+
+	fmt.Printf("\r🔄 Monitoring %d pods... ", len(pods))
+
+	for _, pod := range pods {
+		anomalies := m.detector.DetectAnomalies(pod)
+		for _, anom := range anomalies {
+			select {
+			case m.anomalies <- anom:
+			default:
+				log.Println("Anomaly channel full, dropping anomaly")
+			}
+		}
+	}
+
+	return nil
+}
+
+func (m *AnomalyMonitor) displayAnomalies(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case anom := <-m.anomalies:
+			m.printAnomaly(anom)
+		}
+	}
+}
+
+func (m *AnomalyMonitor) printAnomaly(anom anomaly.Anomaly) {
+	var emoji string
+	switch anom.Severity {
+	case "CRITICAL":
+		emoji = "🚨"
+	case "HIGH":
+		emoji = "⚠️"
+	case "WARNING":
+		emoji = "⚡"
+	default:
+		emoji = "ℹ️"
+	}
+
+	timestamp := anom.Timestamp.Format("15:04:05")
+	fmt.Printf("\n%s [%s] %s\n", emoji, timestamp, anom.String())
+}
